@@ -1,0 +1,171 @@
+#Concurrent Ticket Booking System with Seat Locking and Confirmation
+const express = require('express');
+const bodyParser = require('body-parser');
+const axios = require('axios');
+
+const app = express();
+app.use(bodyParser.json());
+
+const TOTAL_SEATS = 10;
+const LOCK_DURATION_MS = 60 * 1000;
+
+const seats = {};
+for (let i = 1; i <= TOTAL_SEATS; i++) {
+  seats[i] = {
+    status: 'available',
+    lockedBy: null,
+    lockTimer: null,
+    lockExpiresAt: null
+  };
+}
+
+function getSeatView() {
+  const out = {};
+  for (const id in seats) {
+    const s = seats[id];
+    out[id] = {
+      status: s.status,
+      lockedBy: s.lockedBy,
+      lockExpiresAt: s.lockExpiresAt ? new Date(s.lockExpiresAt).toISOString() : null
+    };
+  }
+  return out;
+}
+
+function releaseLock(id, reason = 'expired') {
+  const seat = seats[id];
+  if (!seat) return;
+  if (seat.lockTimer) {
+    clearTimeout(seat.lockTimer);
+    seat.lockTimer = null;
+  }
+  if (seat.status === 'locked') {
+    seat.status = 'available';
+    const prevLockedBy = seat.lockedBy;
+    seat.lockedBy = null;
+    seat.lockExpiresAt = null;
+    console.log(`Lock on seat ${id} released (${reason})${prevLockedBy ? ' (was locked by ' + prevLockedBy + ')' : ''}`);
+  }
+}
+
+app.get('/seats', (req, res) => {
+  return res.json(getSeatView());
+});
+
+app.post('/lock/:id', (req, res) => {
+  const id = String(req.params.id);
+  const user = req.body && req.body.user ? String(req.body.user) : 'anonymous';
+
+  const seat = seats[id];
+  if (!seat) {
+    return res.status(404).json({ message: `Seat ${id} does not exist.` });
+  }
+
+  if (seat.status === 'booked') {
+    return res.status(400).json({ message: `Seat ${id} is already booked and cannot be locked.` });
+  }
+
+  if (seat.status === 'locked') {
+    if (seat.lockExpiresAt && Date.now() > seat.lockExpiresAt) {
+      releaseLock(id, 'auto-expiry-before-lock');
+    } else {
+      return res.status(400).json({ message: `Seat ${id} is currently locked by ${seat.lockedBy}.` });
+    }
+  }
+
+  seat.status = 'locked';
+  seat.lockedBy = user;
+  seat.lockExpiresAt = Date.now() + LOCK_DURATION_MS;
+
+  if (seat.lockTimer) clearTimeout(seat.lockTimer);
+  seat.lockTimer = setTimeout(() => {
+    releaseLock(id, 'timer-expired');
+  }, LOCK_DURATION_MS);
+
+  console.log(`Seat ${id} locked by ${user} until ${new Date(seat.lockExpiresAt).toISOString()}`);
+  return res.json({ message: `Seat ${id} locked successfully. Confirm within ${Math.round(LOCK_DURATION_MS/1000)} seconds.`, seat: { id, status: seat.status, lockedBy: seat.lockedBy, lockExpiresAt: new Date(seat.lockExpiresAt).toISOString() } });
+});
+
+app.post('/confirm/:id', (req, res) => {
+  const id = String(req.params.id);
+  const user = req.body && req.body.user ? String(req.body.user) : 'anonymous';
+
+  const seat = seats[id];
+  if (!seat) {
+    return res.status(404).json({ message: `Seat ${id} does not exist.` });
+  }
+
+  if (seat.status !== 'locked') {
+    return res.status(400).json({ message: `Seat is not locked and cannot be booked` });
+  }
+
+  if (seat.lockExpiresAt && Date.now() > seat.lockExpiresAt) {
+    releaseLock(id, 'confirm-after-expiry');
+    return res.status(400).json({ message: `Lock on seat ${id} has expired. Cannot confirm.` });
+  }
+
+  if (seat.lockedBy !== user) {
+    return res.status(403).json({ message: `Seat ${id} is locked by another user and cannot be confirmed by you.` });
+  }
+
+  if (seat.lockTimer) {
+    clearTimeout(seat.lockTimer);
+    seat.lockTimer = null;
+  }
+  seat.status = 'booked';
+  seat.lockedBy = null;
+  seat.lockExpiresAt = null;
+
+  console.log(`Seat ${id} booked by ${user}`);
+  return res.json({ message: `Seat ${id} booked successfully!` });
+});
+
+app.post('/reset', (req, res) => {
+  for (const id in seats) {
+    releaseLock(id, 'reset');
+    seats[id].status = 'available';
+    seats[id].lockedBy = null;
+    seats[id].lockExpiresAt = null;
+  }
+  return res.json({ message: 'All seats reset to available.' });
+});
+
+const PORT = process.env.PORT || 3000;
+const server = app.listen(PORT, () => {
+  console.log(`Ticket booking server running on http://localhost:${PORT}`);
+});
+
+if (process.argv[2] === 'test') {
+  (async function runTest() {
+    const base = `http://localhost:${PORT}`;
+    console.log('Resetting seats...');
+    await axios.post(base + '/reset');
+
+    const seatId = 5;
+    console.log(`Simulating two concurrent lock requests for seat ${seatId} (alice and bob)...`);
+
+    const p1 = axios.post(base + `/lock/${seatId}`, { user: 'alice' }).then(r => ({ who: 'alice', status: r.status, data: r.data })).catch(e => ({ who: 'alice', error: e.response ? e.response.data : e.message }));
+    const p2 = axios.post(base + `/lock/${seatId}`, { user: 'bob' }).then(r => ({ who: 'bob', status: r.status, data: r.data })).catch(e => ({ who: 'bob', error: e.response ? e.response.data : e.message }));
+
+    const results = await Promise.all([p1, p2]);
+    console.log('Results of concurrent lock attempts:');
+    console.log(results);
+
+    const locker = results.find(r => r.data && r.data.seat);
+    if (locker) {
+      const whoLocked = locker.who;
+      console.log(`${whoLocked} got the lock. Attempting confirm by ${whoLocked}...`);
+      const confirm = await axios.post(base + `/confirm/${seatId}`, { user: whoLocked }).then(r => r.data).catch(e => e.response ? e.response.data : e.message);
+      console.log('Confirm response:', confirm);
+
+      const other = results.find(r => r.who !== whoLocked);
+      console.log(`Attempting confirm by ${other.who} (should fail)...`);
+      const confirmOther = await axios.post(base + `/confirm/${seatId}`, { user: other.who }).then(r => r.data).catch(e => e.response ? e.response.data : e.message);
+      console.log('Other confirm response:', confirmOther);
+    } else {
+      console.log('No one could lock seat (both failed)');
+    }
+
+    server.close(() => process.exit(0));
+  })();
+}
